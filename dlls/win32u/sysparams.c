@@ -178,6 +178,13 @@ static struct monitor virtual_monitor =
     .rc_work.bottom = 768,
 };
 
+/* An Obelisk switch: set and not "0", as winemac.drv reads it */
+static BOOL obelisk_switch( const char *name )
+{
+    const char *env = getenv( name );
+    return env && *env && *env != '0';
+}
+
 /* the various registry keys that are used to store parameters */
 enum parameter_key
 {
@@ -1110,6 +1117,10 @@ static BOOL read_gpu_from_registry( struct gpu *gpu )
 
 static const char* driver_vendor_to_version( UINT16 vendor )
 {
+    /* D3DMetal then presents an NVIDIA adapter, to run a game's DLSS on MetalFX, and the
+     * game reads the version as NVIDIA's: the default would be driver 010.00 to it. */
+    if (obelisk_switch( "D3DM_ENABLE_METALFX" )) vendor = 0x10de;
+
     /* The last seven digits are the driver number. */
     switch (vendor)
     {
@@ -5942,6 +5953,9 @@ void sysparams_init(void)
         decorated_mode = IS_OPTION_TRUE( buffer[0] );
     if (!get_config_key( hkey, appkey, "EmulateModeset", buffer, sizeof(buffer) ))
         emulate_modeset = IS_OPTION_TRUE( buffer[0] );
+
+    /* Obelisk turns mode emulation on for a game without touching its prefix */
+    if (obelisk_switch( "WINE_OBELISK_EMULATE_MODES" )) emulate_modeset = TRUE;
 
 #undef IS_OPTION_TRUE
 

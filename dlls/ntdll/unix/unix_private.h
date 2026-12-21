@@ -98,6 +98,14 @@ static inline BOOL is_arm64ec(void)
             main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64);
 }
 
+/* Obelisk: the most replies a thread may leave unread in its reply pipe, the deferred closes' and the event pool
+ * batch's: each is a union generic_reply of 64 bytes without data. On the Linux engine the reply pipe is a macOS pipe,
+ * which holds 512 bytes until a write needs more, and does not grow while the pipes of the whole Mac use 16 MB: the
+ * next reply's write then fails with EAGAIN and wineserver ends the thread, with the locks it holds ("reply write:
+ * Resource temporarily unavailable"; 16 unread replies froze a game that way). 8 replies fill those 512 bytes. */
+#define MAX_UNREAD_REPLIES 8
+C_ASSERT( MAX_UNREAD_REPLIES * sizeof(union generic_reply) <= 512 );
+
 /* thread private data, stored in NtCurrentTeb()->GdiTebBatch */
 struct ntdll_thread_data
 {
@@ -116,6 +124,11 @@ struct ntdll_thread_data
     PRTL_THREAD_START_ROUTINE start;         /* thread entry point */
     void                     *param;         /* thread entry point parameter */
     void                     *jmp_buf;       /* setjmp buffer for exception handling */
+    BOOL                      unstarted;     /* has run no user code yet; only its own thread uses it */
+    TEB                      *next_killed;   /* next killed thread whose TEB and stacks wait to be freed */
+    unsigned int              pending_count; /* deferred closes sent without reading their replies yet */
+    unsigned short            pending_slots[MAX_UNREAD_REPLIES]; /* their deferred_close_handles slots, oldest first */
+    unsigned int              unread_requests; /* requests of server_send_request whose replies are not read yet */
 };
 
 C_ASSERT( sizeof(struct ntdll_thread_data) <= sizeof(((TEB *)0)->GdiTebBatch) );
@@ -210,6 +223,7 @@ extern BOOL simulate_writecopy;
 
 extern void init_environment(void);
 extern void init_startup_info(void);
+extern void apply_process_rules( RTL_USER_PROCESS_PARAMETERS *params );
 extern void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_flags,
                                   const RTL_USER_PROCESS_PARAMETERS *params,
                                   const struct pe_image_info *pe_info, DWORD *info_size );
@@ -225,6 +239,11 @@ extern ULONG_PTR redirect_arm64ec_rva( void *module, ULONG_PTR rva, const IMAGE_
 extern void start_server( BOOL debug );
 
 extern unsigned int server_call_unlocked( void *req_ptr );
+extern unsigned int server_send_request( void *req_ptr );
+extern void server_read_replies( union generic_reply *replies, unsigned int count );
+extern BOOL server_close_handle_deferred( HANDLE handle );
+extern BOOL server_close_is_pending( HANDLE handle );
+extern void server_forget_deferred_closes(void);
 extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
 extern void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
 extern unsigned int server_select( const union select_op *select_op, data_size_t size, UINT flags,
@@ -401,7 +420,8 @@ extern NTSTATUS wow64_wine_spawnvp( void *args );
 
 extern void dbg_init(void);
 
-extern void close_inproc_sync( HANDLE handle );
+extern BOOL close_inproc_sync( HANDLE handle );
+extern void unmark_plain_event( HANDLE handle );
 
 extern NTSTATUS call_user_apc_dispatcher( CONTEXT *context_ptr, unsigned int flags, ULONG_PTR arg1, ULONG_PTR arg2,
                                           ULONG_PTR arg3, PNTAPCFUNC func, NTSTATUS status );
@@ -567,6 +587,7 @@ enum loadorder
     LO_DEFAULT          /* nothing specified, use default strategy */
 };
 
+extern void add_load_order_override( const WCHAR *entry );
 extern void set_load_order_app_name( const WCHAR *app_name );
 extern enum loadorder get_load_order( const UNICODE_STRING *nt_name );
 
