@@ -377,31 +377,50 @@ static NTSTATUS wow64_npt_do_write(void *args)
 static NTSTATUS wow64_npt_do_mmap(void *args)
 {
    struct wow64_npt_unix_mmap_params *p32 = args;
-   void *r = mmap(NULL, p32->size, PROT_READ | PROT_WRITE,
-                  MAP_SHARED | MAP_32BIT, p32->fd, 0);
+   static unsigned int cursor;
+   const uintptr_t limit = 0x100000000ULL;
+   const uintptr_t base = 0x80000000ULL, step = 0x04000000ULL;
+   const unsigned int slots = (0xE8000000ULL - base) / step;
+   unsigned int start;
+   void *r;
+
+   p32->result_ptr = 0;
+   if (!p32->size || p32->size >= limit)
+      return STATUS_SUCCESS;
+
+   r = mmap(NULL, p32->size, PROT_READ | PROT_WRITE,
+            MAP_SHARED | MAP_32BIT, p32->fd, 0);
+   if (r != MAP_FAILED && (!r || (uintptr_t)r > limit - p32->size)) {
+      munmap(r, p32->size);
+      r = MAP_FAILED;
+   } else if (r == MAP_FAILED && errno != ENOMEM && errno != EAGAIN) {
+      /* An invalid descriptor or protection failure cannot be fixed by
+       * searching a different address range. */
+      return STATUS_SUCCESS;
+   }
    if (r == MAP_FAILED) {
-      /* Fallback: probe hints in the upper 2 GiB - 3.75 GiB 32-bit range
-       * when the default [1 GiB, 2 GiB) MAP_32BIT window is full. */
-      for (uintptr_t hint = 0x80000000ULL; hint < 0xE8000000ULL; hint += 0x04000000ULL) {
+      /* Hints only. Start after the last successful slot and wrap once.
+       * The kernel may ignore a hint, so validate the entire returned span. */
+      start = __atomic_load_n(&cursor, __ATOMIC_RELAXED);
+      for (unsigned int i = 0; i < slots; ++i) {
+         const unsigned int slot = (start + i) % slots;
+         const uintptr_t hint = base + slot * step;
          void *cand = mmap((void *)hint, p32->size, PROT_READ | PROT_WRITE,
                            MAP_SHARED, p32->fd, 0);
-         if (cand != MAP_FAILED) {
-            if ((uintptr_t)cand + p32->size <= 0x100000000ULL) {
-               r = cand;
+         if (cand == MAP_FAILED) {
+            if (errno != ENOMEM && errno != EAGAIN)
                break;
-            }
-            munmap(cand, p32->size);
+            continue;
          }
+         if (cand && (uintptr_t)cand <= limit - p32->size) {
+            __atomic_store_n(&cursor, (slot + 1) % slots, __ATOMIC_RELAXED);
+            r = cand;
+            break;
+         }
+         munmap(cand, p32->size);
       }
-   }
-   if (r == MAP_FAILED) {
-      p32->result_ptr = 0;
-      return STATUS_SUCCESS;
-   }
-   if ((uintptr_t)r + p32->size > 0x100000000ULL) {
-      munmap(r, p32->size);
-      p32->result_ptr = 0;
-      return STATUS_SUCCESS;
+      if (r == MAP_FAILED)
+         return STATUS_SUCCESS;
    }
    p32->result_ptr = (uint32_t)(uintptr_t)r;
    return STATUS_SUCCESS;
