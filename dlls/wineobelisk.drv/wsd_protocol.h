@@ -59,6 +59,8 @@ enum {
   WSD_AUDIO_OPEN_INPUT = 34, /* wsd_audio_open + 1 fd: an input stream (the default microphone) writing a shared ring */
   WSD_SET_DISPLAY_MODE = 35, /* wsd_display_mode: the size the client's game switched the display to, see PROTOCOL.md */
   WSD_CLIPBOARD_SET = 36,    /* UTF-8 text: update the Mac's general pasteboard from the Windows clipboard */
+  WSD_IME_SET_STATE = 44,   /* wsd_ime_state: opt a window into composition */
+  WSD_IME_SET_RECT = 45,    /* wsd_ime_rect: position the candidate UI */
 };
 
 /* server -> client */
@@ -82,6 +84,7 @@ enum {
   WSD_EV_DISPLAY = 117,    /* wsd_hello_reply: the main screen changed (size, scale, refresh rate or work area) */
   WSD_EV_APP_DEACTIVATED = 118, /* no payload: another app became the active one (Cmd-Tab, a click, a link opened) */
   WSD_EV_CLIPBOARD = 119,       /* UTF-8 text: the Mac's general pasteboard changed */
+  WSD_EV_IME_UPDATE = 124,      /* wsd_ev_ime_update + UTF-8 preedit and result */
 };
 
 enum { WSD_FMT_BGRA8 = 1, WSD_FMT_RGBA8 = 2, WSD_FMT_RGB10A2 = 3 };
@@ -122,6 +125,13 @@ struct wsd_window_create {
 };
 struct wsd_window { uint32_t window_id; };
 struct wsd_window_flag { uint32_t window_id; uint32_t value; };
+enum { WSD_IME_OFF, WSD_IME_AUTO, WSD_IME_OPEN };
+struct wsd_ime_state { uint32_t window_id, state; };
+struct wsd_ime_rect {
+  uint32_t window_id;
+  int32_t x, y; /* window pixels, top-left origin */
+  uint32_t width, height;
+};
 struct wsd_cursor_clip {
   uint32_t window_id;
   uint32_t enable;
@@ -217,6 +227,13 @@ struct wsd_app_icon {
   uint64_t size;           /* stride * height; pixels are BGRA8 with straight (not premultiplied) alpha */
 };
 
+enum { WSD_IME_HAS_COMP = 1u << 0, WSD_IME_HAS_RESULT = 1u << 1 };
+struct wsd_ev_ime_update {
+  uint32_t window_id;
+  uint32_t flags; /* WSD_IME_HAS_*; empty composition clears the preedit */
+  uint32_t cursor_begin, cursor_end; /* selection in UTF-8 bytes of the preedit */
+  uint32_t comp_len, result_len; /* following UTF-8 byte counts, without terminators */
+};
 struct wsd_ev_key {
   uint32_t window_id;
   uint32_t flags;      /* WSD_KEY_* */
@@ -275,6 +292,9 @@ WSD_ASSERT_SIZE(wsd_debug_input, 16);
 WSD_ASSERT_SIZE(wsd_audio_ring, 64);
 WSD_ASSERT_SIZE(wsd_audio_open, 40);
 WSD_ASSERT_SIZE(wsd_app_icon, 32);
+WSD_ASSERT_SIZE(wsd_ime_state, 8);
+WSD_ASSERT_SIZE(wsd_ime_rect, 20);
+WSD_ASSERT_SIZE(wsd_ev_ime_update, 24);
 WSD_ASSERT_SIZE(wsd_ev_key, 24);
 WSD_ASSERT_SIZE(wsd_ev_button, 32);
 WSD_ASSERT_SIZE(wsd_ev_motion, 24);

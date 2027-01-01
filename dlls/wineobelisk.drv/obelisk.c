@@ -96,6 +96,7 @@ static int wsd_fd = -1;
 static pthread_mutex_t write_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t win_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct obelisk_win windows[WSD_MAX_WINDOWS];
+static BOOL ime_disabled; /* protected by win_lock after init: profile opt-out or old wsd */
 static UINT next_buffer_id = 1;
 static UINT64 present_serial;
 static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -231,6 +232,14 @@ static struct obelisk_win *get_win_by_id( UINT id )
 }
 
 static UINT win_id( struct obelisk_win *win ) { return win - windows + 1; }
+
+/* win_lock held. AUTO waits for a caret, OPEN also works for a control that only opens its IME. */
+static void set_ime_state( struct obelisk_win *win, UINT state )
+{
+    struct wsd_ime_state req = { win_id( win ), state };
+
+    if (!ime_disabled) wsd_send( WSD_IME_SET_STATE, &req, sizeof(req), NULL, 0, -1 );
+}
 
 static struct obelisk_win *alloc_win( HWND hwnd )
 {
@@ -561,6 +570,7 @@ static void OBELISK_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_h
         if (n > 0) RtlUnicodeToUTF8N( title, sizeof(title), &len, textW, n * sizeof(WCHAR) );
         if (!wsd_send( WSD_WINDOW_CREATE, &create, sizeof(create), title, len, -1 )) goto done;
         win->created = TRUE;
+        set_ime_state( win, WSD_IME_AUTO );
         win->style = frame;
         /* nptunix (Neptune D3D presentation) finds the wsd window of a HWND through this property */
         NtUserSetProp( hwnd, obelisk_window_propW, ULongToHandle( win_id( win ) ));
@@ -1114,6 +1124,73 @@ static const struct { WORD vk; WORD scan; } keymap[128] =
     {0,0},                                                                                             /* 0x78 */
 };
 
+static void OBELISK_NotifyIMEStatus( HWND hwnd, UINT status )
+{
+    struct obelisk_win *win;
+
+    if (!hwnd || !(hwnd = NtUserGetAncestor( hwnd, GA_ROOT ))) return;
+    pthread_mutex_lock( &win_lock );
+    if ((win = get_win( hwnd )) && win->created)
+        set_ime_state( win, status ? WSD_IME_OPEN : WSD_IME_AUTO );
+    pthread_mutex_unlock( &win_lock );
+}
+
+/* win32u has mapped the control's caret to screen pixels and found the top-level window. */
+static BOOL OBELISK_SetIMECompositionRect( HWND hwnd, RECT rect )
+{
+    struct obelisk_win *win;
+    BOOL ret = FALSE;
+
+    pthread_mutex_lock( &win_lock );
+    if (!ime_disabled && (win = get_win( hwnd )) && win->created)
+    {
+        struct wsd_ime_rect req = { win_id( win ), rect.left - win->visible.left,
+                                     rect.top - win->visible.top,
+                                     max( (LONGLONG)rect.right - rect.left, 0 ),
+                                     max( (LONGLONG)rect.bottom - rect.top, 0 ) };
+        ret = wsd_send( WSD_IME_SET_RECT, &req, sizeof(req), NULL, 0, -1 );
+    }
+    pthread_mutex_unlock( &win_lock );
+    return ret;
+}
+
+/* Like winewayland.drv, post to the window thread. win32u copies both strings before returning.
+ * Each UTF-8 byte needs at most one UTF-16 code unit, plus a terminator per string. */
+static void ime_update( HWND hwnd, const struct wsd_ev_ime_update *ev, UINT len )
+{
+    const char *text;
+    WCHAR buffer[WSD_MAX_PAYLOAD + 2], *comp = NULL, *result = NULL;
+    DWORD size, begin = 0, end = 0;
+
+    if (len < sizeof(*ev) || len > WSD_MAX_PAYLOAD) return;
+    text = (const char *)(ev + 1);
+    len -= sizeof(*ev);
+    if (!ev->flags || (ev->flags & ~(WSD_IME_HAS_COMP | WSD_IME_HAS_RESULT)) ||
+        ev->comp_len > len || ev->result_len != len - ev->comp_len ||
+        (ev->comp_len && !(ev->flags & WSD_IME_HAS_COMP)) ||
+        !!ev->result_len != !!(ev->flags & WSD_IME_HAS_RESULT) ||
+        ev->cursor_begin > ev->cursor_end || ev->cursor_end > ev->comp_len || memchr( text, 0, len ))
+        return;
+
+    if (ev->flags & WSD_IME_HAS_COMP)
+    {
+        comp = buffer;
+        if (RtlUTF8ToUnicodeN( comp, ev->comp_len * sizeof(WCHAR), &size, text, ev->comp_len ) ||
+            RtlUTF8ToUnicodeN( NULL, 0, &begin, text, ev->cursor_begin ) ||
+            RtlUTF8ToUnicodeN( NULL, 0, &end, text, ev->cursor_end )) return;
+        comp[size / sizeof(WCHAR)] = 0;
+    }
+    if (ev->flags & WSD_IME_HAS_RESULT)
+    {
+        result = buffer + ev->comp_len + 1;
+        if (RtlUTF8ToUnicodeN( result, ev->result_len * sizeof(WCHAR), &size,
+                              text + ev->comp_len, ev->result_len )) return;
+        result[size / sizeof(WCHAR)] = 0;
+    }
+    NtUserMessageCall( hwnd, WINE_IME_POST_UPDATE, MAKELONG( begin / sizeof(WCHAR), end / sizeof(WCHAR) ),
+                       (LPARAM)comp, result, NtUserImeDriverCall, FALSE );
+}
+
 static void send_key( HWND hwnd, const struct wsd_ev_key *ev )
 {
     INPUT input = { .type = INPUT_KEYBOARD };
@@ -1327,7 +1404,8 @@ static void handle_event( const struct wsd_hdr *hdr, const char *payload )
         hdr->type != WSD_EV_DISPLAY && hdr->type != WSD_EV_CLIPBOARD && hdr->len >= 4)
     {
         pthread_mutex_lock( &win_lock );
-        if ((win = get_win_by_id( w->window_id )))
+        if ((win = get_win_by_id( w->window_id )) &&
+            (hdr->type != WSD_EV_IME_UPDATE || (win->created && !ime_disabled)))
         {
             hwnd = win->hwnd;
             visible = win->visible;
@@ -1357,6 +1435,9 @@ static void handle_event( const struct wsd_hdr *hdr, const char *payload )
         if (listener && (ev->buffer_id & 0x80000000)) listener( ev->buffer_id, ev->serial, ev->presented_ns );
         break;
     }
+    case WSD_EV_IME_UPDATE:
+        if (hwnd) ime_update( hwnd, (const void *)payload, hdr->len );
+        break;
     case WSD_EV_KEY:
     {
         const struct wsd_ev_key *ev = (const void *)payload;
@@ -1549,6 +1630,17 @@ static void handle_event( const struct wsd_hdr *hdr, const char *payload )
     case WSD_EV_ERROR:
     {
         const struct wsd_ev_error *ev = (const void *)payload;
+        if (hdr->len < sizeof(*ev)) break;
+        /* Only an unknown request disables IME for the whole connection. wsd sends Darwin errno. */
+        if (ev->code == -78 /* ENOSYS */ &&
+            (ev->request_type == WSD_IME_SET_STATE || ev->request_type == WSD_IME_SET_RECT))
+        {
+            pthread_mutex_lock( &win_lock );
+            ime_disabled = TRUE;
+            pthread_mutex_unlock( &win_lock );
+            TRACE( "wsd does not support text input (%d)\n", ev->code );
+            break;
+        }
         ERR( "wsd rejected request %u: %d\n", ev->request_type, ev->code );
         if (ev->request_type == WSD_SET_DISPLAY_MODE) /* a wsd from before the display mode: nothing to wait for */
         {
@@ -1663,6 +1755,8 @@ static const struct user_driver_funcs obeliskdrv_funcs =
     .pGetWindowStyleMasks = OBELISK_GetWindowStyleMasks,
     .pSetCursor = OBELISK_SetCursor,
     .pSetCursorPos = OBELISK_SetCursorPos,
+    .pNotifyIMEStatus = OBELISK_NotifyIMEStatus,
+    .pSetIMECompositionRect = OBELISK_SetIMECompositionRect,
     .pSetWindowText = OBELISK_SetWindowText,
     .pSystemParametersInfo = OBELISK_SystemParametersInfo,
     .pUpdateClipboard = OBELISK_UpdateClipboard,
@@ -1675,6 +1769,7 @@ static const struct user_driver_funcs obeliskdrv_funcs =
 static NTSTATUS obeliskdrv_init( void *arg )
 {
     const char *path = getenv( "WINE_OBELISK_SOCKET" );
+    const char *ime = getenv( "WINE_OBELISK_IME" );
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
     struct wsd_hello req = { WSD_PROTOCOL_VERSION, getpid() };
     char payload[WSD_MAX_PAYLOAD];
@@ -1697,6 +1792,7 @@ static NTSTATUS obeliskdrv_init( void *arg )
     memcpy( &hello, payload, min( hdr.len, sizeof(hello) ));
     TRACE( "wsd pid %u display %ux%u @%u Hz scale %u/1000\n", hello.server_pid, hello.display_width_px,
            hello.display_height_px, hello.max_refresh_hz, hello.backing_scale_x1000 );
+    ime_disabled = ime && !strcmp( ime, "0" );
     __wine_set_user_driver( &obeliskdrv_funcs, WINE_GDI_DRIVER_VERSION );
     return STATUS_SUCCESS;
 
