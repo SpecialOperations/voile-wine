@@ -1145,8 +1145,9 @@ static BOOL OBELISK_SetIMECompositionRect( HWND hwnd, RECT rect )
     if (!ime_disabled && (win = get_win( hwnd )) && win->created)
     {
         struct wsd_ime_rect req = { win_id( win ), rect.left - win->visible.left,
-                                     rect.top - win->visible.top, rect.right - rect.left,
-                                     rect.bottom - rect.top };
+                                     rect.top - win->visible.top,
+                                     max( (LONGLONG)rect.right - rect.left, 0 ),
+                                     max( (LONGLONG)rect.bottom - rect.top, 0 ) };
         ret = wsd_send( WSD_IME_SET_RECT, &req, sizeof(req), NULL, 0, -1 );
     }
     pthread_mutex_unlock( &win_lock );
